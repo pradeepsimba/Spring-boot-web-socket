@@ -375,13 +375,27 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
      */
     private List<HistoricalData> fetchChunk(List<Long> ids) {
         String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
-        String sql = FETCH_BY_IDS_SQL_PREFIX + placeholders + ")";
+        // The start_time bounds exist purely for partition pruning. app_historical_data is range
+        // partitioned by start_time (daily, per interval) and `h.id` alone is not a partition key, so
+        // without them every call planned and probed ALL ~720 partitions: measured on the live DB,
+        // 263 ms (202 ms of it planning) vs 10.9 ms with the bounds (25 partitions), identical rows.
+        // This query was ~85% planning time and the largest single consumer of database time. A
+        // live update only ever touches the current session's candles, so [yesterday, day-after-
+        // tomorrow) (IST wall-clock, matching the naive column) covers everything the live writer
+        // produces; the upper bound also excludes the pre-created future partitions. Candles older
+        // than that window (e.g. a multi-day backfill) are no longer re-broadcast as "live".
+        String sql = FETCH_BY_IDS_SQL_PREFIX + placeholders + ") AND h.start_time >= ? AND h.start_time < ?";
+        java.time.LocalDate todayIst = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
+        java.time.LocalDateTime windowStart = todayIst.minusDays(1).atStartOfDay();
+        java.time.LocalDateTime windowEnd = todayIst.plusDays(2).atStartOfDay();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setQueryTimeout(queryTimeoutSeconds);
             for (int i = 0; i < ids.size(); i++) {
                 ps.setLong(i + 1, ids.get(i));
             }
+            ps.setObject(ids.size() + 1, windowStart);
+            ps.setObject(ids.size() + 2, windowEnd);
             List<HistoricalData> result = new ArrayList<>(ids.size());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {

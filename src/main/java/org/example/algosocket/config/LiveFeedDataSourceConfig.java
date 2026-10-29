@@ -64,13 +64,22 @@ public class LiveFeedDataSourceConfig {
 
     @Primary
     @Bean
-    public JdbcTemplate jdbcTemplate(DataSource dataSource) {
-        return new JdbcTemplate(dataSource);
+    public JdbcTemplate jdbcTemplate(DataSource dataSource,
+                                     @Value("${spring.jdbc.template.query-timeout:10}") int queryTimeoutSeconds) {
+        // spring.jdbc.template.query-timeout only binds to Boot's AUTO-configured JdbcTemplate; these
+        // are built by hand, so without this a slow query ran unbounded and a few of them pinned
+        // every query-executor thread.
+        JdbcTemplate template = new JdbcTemplate(dataSource);
+        template.setQueryTimeout(queryTimeoutSeconds);
+        return template;
     }
 
     @Bean
-    public JdbcTemplate liveFeedJdbcTemplate(DataSource liveFeedDataSource) {
-        return new JdbcTemplate(liveFeedDataSource);
+    public JdbcTemplate liveFeedJdbcTemplate(DataSource liveFeedDataSource,
+                                             @Value("${spring.jdbc.template.query-timeout:10}") int queryTimeoutSeconds) {
+        JdbcTemplate template = new JdbcTemplate(liveFeedDataSource);
+        template.setQueryTimeout(queryTimeoutSeconds);
+        return template;
     }
 
     @Bean
