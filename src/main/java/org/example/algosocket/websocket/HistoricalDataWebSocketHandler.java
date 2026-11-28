@@ -3,6 +3,7 @@ package org.example.algosocket.websocket;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.example.algosocket.model.FilterCriteria;
 import org.example.algosocket.model.HistoricalData;
+import org.example.algosocket.repository.HistoricalDataQueryBuilder;
 import org.example.algosocket.service.HistoricalDataService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,10 +19,13 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 import com.fasterxml.jackson.core.type.TypeReference;
 
 import java.io.IOException;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -141,15 +145,24 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             executor.shutdown();
         }
         queryExecutor.shutdown();
+        // ONE shared deadline for all lanes + the query executor (it used to be 2 s EACH, i.e.
+        // up to ~2 s x (lanes + 1) when many lanes were stuck in blocking writes - far beyond the
+        // 20 s spring.lifecycle.timeout-per-shutdown-phase / 25 s compose stop_grace_period, which
+        // do not bound @PreDestroy hooks). Once the budget is spent, remaining executors get
+        // shutdownNow() immediately.
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(SHUTDOWN_BUDGET_SECONDS);
         for (ExecutorService executor : broadcastExecutors) {
-            awaitOrForceShutdown(executor);
+            awaitOrForceShutdown(executor, deadlineNanos);
         }
-        awaitOrForceShutdown(queryExecutor);
+        awaitOrForceShutdown(queryExecutor, deadlineNanos);
     }
 
-    private static void awaitOrForceShutdown(ExecutorService executor) {
+    private static final long SHUTDOWN_BUDGET_SECONDS = 5;
+
+    private static void awaitOrForceShutdown(ExecutorService executor, long deadlineNanos) {
         try {
-            if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
+            long remainingNanos = Math.max(0L, deadlineNanos - System.nanoTime());
+            if (!executor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS)) {
                 executor.shutdownNow();
             }
         } catch (InterruptedException e) {
@@ -236,8 +249,21 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
                             LOGGER.warn("One-shot query timed out for session {}", session.getId());
                             send(session, "{\"error\":\"query_timeout\"}");
                         } else {
-                            LOGGER.warn("One-shot query failed for session {}: {}", session.getId(), ex.getMessage(), ex);
-                            send(session, "{\"error\":\"query_failed\"}");
+                            // supplyAsync wraps a task failure in CompletionException - unwrap to see
+                            // the real cause.
+                            Throwable cause = (ex instanceof CompletionException && ex.getCause() != null)
+                                    ? ex.getCause() : ex;
+                            if (cause instanceof HistoricalDataQueryBuilder.NoFilterCriteriaException
+                                    || cause instanceof HistoricalDataQueryBuilder.FilterTooLargeException) {
+                                // The CLIENT's request was unusable (no criteria at all, or a list over
+                                // the 300 cap) - same code as every other malformed request, not a
+                                // server-side query failure.
+                                LOGGER.warn("One-shot query rejected for session {}: {}", session.getId(), cause.getMessage());
+                                send(session, "{\"error\":\"invalid_request\"}");
+                            } else {
+                                LOGGER.warn("One-shot query failed for session {}: {}", session.getId(), ex.getMessage(), ex);
+                                send(session, "{\"error\":\"query_failed\"}");
+                            }
                         }
                     }, queryExecutor);
         } catch (RejectedExecutionException e) {
@@ -260,6 +286,11 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
         if (json == null) return; // serialization failed; already logged
 
         for (WebSocketSession session : sessions) {
+            // A session still waiting for its bootstrap snapshot to be sent buffers live ticks
+            // instead (see initLiveFeedTail); offer() returns false once the buffer is closed,
+            // i.e. the snapshot is out and the buffered ticks were already handed to the lane.
+            PendingSnapshot pending = pendingSnapshots.get(session.getId());
+            if (pending != null && pending.offer(data, json)) continue;
             submitSend(session, json);
         }
     }
@@ -281,6 +312,17 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
         } catch (Exception e) {
             LOGGER.warn("Failed to send message to session {}, evicting: {}", session.getId(), e.getMessage(), e);
             evict(session);
+            // Evicting only drops the server-side indexes. Without closing the socket the client
+            // stays connected but silently unsubscribed (zombie) and never learns it must
+            // reconnect/resubscribe. (A decorator limit breach already closes the session itself;
+            // the isOpen() check makes this a no-op then.)
+            try {
+                if (session.isOpen()) {
+                    session.close(CloseStatus.SERVER_ERROR);
+                }
+            } catch (Exception closeEx) {
+                LOGGER.debug("Closing session {} after send failure also failed: {}", session.getId(), closeEx.getMessage());
+            }
         }
     }
 
@@ -298,6 +340,7 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             FilterCriteria previous = liveFeedFilters.remove(session.getId());
             removeFromIndex(session, previous);
             sessionSenders.remove(session.getId());
+            pendingSnapshots.remove(session.getId());
         }
     }
 
@@ -389,7 +432,10 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
                 queryExecutor.execute(() -> initLiveFeedTail(session, filterObjects, true));
             } catch (RejectedExecutionException e) {
                 LOGGER.warn("Query executor queue full; rejecting LIVE_FEED_INIT for session {}", session.getId());
-                send(session, "{\"error\":\"server_busy\"}");
+                // Nothing was changed for this session: any PREVIOUS subscription stays active
+                // exactly as it was, and a session with none stays unsubscribed. retry_after_ms
+                // is an additive hint - the client should resend LIVE_FEED_INIT after that delay.
+                send(session, "{\"error\":\"server_busy\",\"retry_after_ms\":1000}");
             }
         } else {
             initLiveFeedTail(session, filterObjects, false);
@@ -398,22 +444,17 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
 
     private void initLiveFeedTail(WebSocketSession session, List<FilterCriteria.FilterObject> filterObjects,
                                    boolean latestOnly) {
-        // Send the bootstrap snapshot BEFORE registering the session for live broadcasts. If we
-        // registered first, a live tick (fired from the PG-listener thread) could interleave with
-        // this snapshot and the client could receive a newer candle followed by the older snapshot,
-        // overwriting fresh data with stale. Snapshot-then-subscribe guarantees the client never
-        // sees a bootstrap value that's older than a live update it already applied.
-        if (latestOnly) {
-            try {
-                send(session, historicalDataService.getLatestPerFilterAsJson(filterObjects));
-            } catch (Exception e) {
-                LOGGER.warn("Failed to send live-feed bootstrap snapshot to session {}: {}",
-                        session.getId(), e.getMessage(), e);
-            }
-        }
-
+        // Registration happens FIRST, but a latestOnly session is registered together with a
+        // PendingSnapshot buffer: live ticks that arrive between registration and the end of the
+        // snapshot send are held back and only released AFTER the snapshot has been sent. That keeps
+        // the original guarantee (a client never sees a live tick before the bootstrap snapshot, so
+        // an older snapshot can't overwrite a newer candle) while closing the old gap where a tick
+        // broadcast between the snapshot read and a register-after-send reached nobody and was never
+        // replayed. Buffered ticks the snapshot already reflects (same row id, snapshot updated_at
+        // >= tick updated_at) are dropped instead of being re-sent as stale (see flushPending).
         FilterCriteria filterCriteria = new FilterCriteria();
         filterCriteria.setFilterObjects(filterObjects);
+        PendingSnapshot pending = latestOnly ? new PendingSnapshot() : null;
         // synchronized(session), matching evict(): without it, an eviction triggered by an
         // unrelated broadcast's send() failure (on the PG-listener thread) could interleave with
         // this swap and get re-registered into liveFeedIndex a moment later with nothing left to
@@ -425,6 +466,10 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             if (!sessionSenders.containsKey(session.getId())) {
                 return;
             }
+            // The buffer must be visible BEFORE the session becomes visible in liveFeedIndex.
+            if (pending != null) {
+                pendingSnapshots.put(session.getId(), pending);
+            }
             // A client re-sending LIVE_FEED_INIT on the same socket replaces its filters rather
             // than adding to them - remove the old index entries (using the filters actually
             // indexed under, not whatever the client sends this time) before indexing the new
@@ -433,6 +478,109 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             FilterCriteria previous = liveFeedFilters.put(session.getId(), filterCriteria);
             removeFromIndex(session, previous);
             addToIndex(session, filterObjects);
+        }
+
+        if (pending == null) {
+            return;
+        }
+
+        String snapshotJson = null;
+        try {
+            snapshotJson = historicalDataService.getLatestPerFilterAsJson(filterObjects);
+            if (snapshotJson != null) {
+                if (liveFeedFilters.get(session.getId()) == filterCriteria) {
+                    send(session, snapshotJson);
+                } else {
+                    // Superseded: the client re-sent LIVE_FEED_INIT (or the session was evicted) while
+                    // this read was in flight. This snapshot predates the newer subscription's own
+                    // snapshot and could reach the client AFTER it, overwriting fresher data with
+                    // stale. It was never sent, so it must not be used to de-duplicate buffered ticks.
+                    LOGGER.debug("Skipping superseded bootstrap snapshot for session {}", session.getId());
+                    snapshotJson = null;
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Failed to send live-feed bootstrap snapshot to session {}: {}",
+                    session.getId(), e.getMessage(), e);
+        } finally {
+            // Always release the buffer (even if the snapshot failed) so the session never stays
+            // in the buffering state and silently swallows live ticks.
+            flushPending(session, pending, snapshotJson);
+        }
+    }
+
+    /**
+     * Releases ticks buffered while the bootstrap snapshot was being read/sent, oldest first, onto
+     * the session's broadcast lane, then closes the buffer so later ticks go straight to the lane.
+     * Done under the buffer's lock so a concurrent broadcast either lands in the buffer (and is
+     * flushed here, in order) or sees it closed and is queued on the lane after the flushed ones.
+     */
+    private void flushPending(WebSocketSession session, PendingSnapshot pending, String snapshotJson) {
+        Map<Long, LocalDateTime> snapshotUpdatedAt = parseSnapshotUpdatedAt(snapshotJson);
+        int dropped;
+        synchronized (pending) {
+            for (int i = 0; i < pending.rows.size(); i++) {
+                if (isSupersededBySnapshot(pending.rows.get(i), snapshotUpdatedAt)) continue;
+                submitSend(session, pending.payloads.get(i));
+            }
+            pending.closed = true;
+            dropped = pending.dropped;
+        }
+        pendingSnapshots.remove(session.getId(), pending);
+        if (dropped > 0) {
+            LOGGER.warn("Session {} buffered more than {} live ticks while waiting for its snapshot; dropped {}.",
+                    session.getId(), MAX_PENDING_LIVE_TICKS, dropped);
+        }
+    }
+
+    private static boolean isSupersededBySnapshot(HistoricalData tick, Map<Long, LocalDateTime> snapshotUpdatedAt) {
+        if (tick.getId() == null || tick.getUpdatedAt() == null) return false;
+        LocalDateTime snapshotTime = snapshotUpdatedAt.get(tick.getId());
+        return snapshotTime != null && !tick.getUpdatedAt().isAfter(snapshotTime);
+    }
+
+    /** row id -> updated_at of the rows in the snapshot JSON; empty if it can't be parsed (then nothing is deduped). */
+    private Map<Long, LocalDateTime> parseSnapshotUpdatedAt(String snapshotJson) {
+        Map<Long, LocalDateTime> result = new HashMap<>();
+        if (snapshotJson == null) return result;
+        try {
+            List<Map<String, Object>> rows = objectMapper.readValue(
+                    snapshotJson, new TypeReference<List<Map<String, Object>>>() {});
+            for (Map<String, Object> row : rows) {
+                Object id = row.get("id");
+                Object updatedAt = row.get("updated_at");
+                if (id instanceof Number number && updatedAt instanceof String text) {
+                    result.put(number.longValue(), LocalDateTime.parse(text));
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.debug("Could not parse snapshot for de-duplication: {}", e.getMessage());
+        }
+        return result;
+    }
+
+    /** Max live ticks held per session while its bootstrap snapshot is outstanding. */
+    private static final int MAX_PENDING_LIVE_TICKS = 2_000;
+
+    // Sessions currently between "registered" and "snapshot sent" (latestOnly init only).
+    private final Map<String, PendingSnapshot> pendingSnapshots = new ConcurrentHashMap<>();
+
+    private static final class PendingSnapshot {
+        private final List<HistoricalData> rows = new ArrayList<>();
+        private final List<String> payloads = new ArrayList<>();
+        private boolean closed;
+        private int dropped;
+
+        /** @return false if the buffer is already closed (caller must send directly). */
+        synchronized boolean offer(HistoricalData data, String payload) {
+            if (closed) return false;
+            if (payloads.size() >= MAX_PENDING_LIVE_TICKS) {
+                dropped++;
+                return true;
+            }
+            rows.add(data);
+            payloads.add(payload);
+            return true;
         }
     }
 }

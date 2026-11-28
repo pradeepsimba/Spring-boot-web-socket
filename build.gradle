@@ -27,3 +27,10 @@ dependencies {
 test {
     useJUnitPlatform()
 }
+
+// Spring Boot 3 builds BOTH the executable jar and a "-plain" jar. The Dockerfile copies
+// build/libs/*.jar to a single file, which then matched two files and failed/produced a broken
+// app.jar. Disabling the plain jar leaves exactly one jar in build/libs.
+tasks.named('jar') {
+    enabled = false
+}

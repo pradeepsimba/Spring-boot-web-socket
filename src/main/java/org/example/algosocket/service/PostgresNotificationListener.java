@@ -243,6 +243,7 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
             lastProcessedMarker = listenEstablishedAt;
 
             long lastKeepAliveAtMs = System.currentTimeMillis();
+            long nextTriggerCheckAtMs = lastKeepAliveAtMs + TRIGGER_RECHECK_INTERVAL_MS;
             while (running) {
                 PGNotification[] notifications = pgConn.getNotifications((int) NOTIFICATION_POLL_TIMEOUT_MS);
 
@@ -258,6 +259,13 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
                                 "Live-feed LISTEN connection failed keepalive check (isValid returned false)");
                     }
                     lastKeepAliveAtMs = nowMs;
+                }
+
+                if (nowMs >= nextTriggerCheckAtMs) {
+                    // A dropped/rebuilt app_historical_data silently loses its trigger: LISTEN stays
+                    // healthy but NOTIFY never fires again. Re-verify periodically (and recreate).
+                    boolean ok = recheckTrigger(conn);
+                    nextTriggerCheckAtMs = nowMs + (ok ? TRIGGER_RECHECK_INTERVAL_MS : TRIGGER_RETRY_INTERVAL_MS);
                 }
 
                 if (notifications == null || notifications.length == 0) continue;
@@ -291,6 +299,64 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
             }
         }
     }
+
+    /** How often the NOTIFY trigger is re-verified while connected; faster retry while it is missing. */
+    private static final long TRIGGER_RECHECK_INTERVAL_MS = 300_000;
+    private static final long TRIGGER_RETRY_INTERVAL_MS = 30_000;
+
+    /**
+     * Re-verifies (and if needed recreates) the NOTIFY trigger on the LISTEN connection. Never
+     * throws and never drops the connection: while the trigger is missing and cannot be recreated
+     * the health indicator reports DOWN (triggerConfirmed=false) and this is retried sooner.
+     * After a successful RECREATE, rows written while NOTIFY was dead are recovered via catch-up.
+     *
+     * @return true if the trigger is present (or was recreated) after this call
+     */
+    private boolean recheckTrigger(Connection conn) {
+        try {
+            if (triggerExists(conn)) {
+                triggerConfirmed = true;
+                triggerEverConfirmed = true;
+                return true;
+            }
+            LOGGER.warn("NOTIFY trigger 'app_historical_data_notify' is missing on app_historical_data "
+                    + "(table dropped/rebuilt?) - recreating it.");
+            triggerEverConfirmed = false;
+            if (createTriggerIfNeeded(conn)) {
+                triggerConfirmed = true;
+                triggerEverConfirmed = true;
+                LocalDateTime since = lastProcessedMarker;
+                if (since != null) {
+                    runCatchUp(since); // recover rows written while NOTIFY was not firing
+                }
+                return true;
+            }
+            triggerConfirmed = false;
+            return false;
+        } catch (Exception e) {
+            LOGGER.warn("Periodic NOTIFY trigger re-check failed: {}", e.getMessage(), e);
+            return false;
+        }
+    }
+
+    private boolean triggerExists(Connection conn) {
+        try (Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(queryTimeoutSeconds);
+            try (ResultSet rs = stmt.executeQuery(TRIGGER_EXISTS_SQL)) {
+                return rs.next();
+            }
+        } catch (Exception e) {
+            // e.g. the table does not exist at all right now - treated as "not present".
+            LOGGER.warn("Could not check for the NOTIFY trigger: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    // Scoped to THIS table (tgrelid) - matching on tgname alone could be satisfied by a same-named
+    // trigger on some other table/schema, leaving app_historical_data without NOTIFY.
+    private static final String TRIGGER_EXISTS_SQL =
+            "SELECT 1 FROM pg_trigger WHERE tgname = 'app_historical_data_notify' "
+                    + "AND tgrelid = 'app_historical_data'::regclass AND NOT tgisinternal";
 
     /** Above this, a batch's fetch-and-broadcast lag is logged at WARN instead of DEBUG. */
     private static final long LAG_WARN_THRESHOLD_MS = 5_000;
@@ -410,6 +476,7 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
             // drop every NOTIFY batch it touches while the health check kept reporting UP (the
             // LISTEN connection is a different pool slot with different failure characteristics).
             // Tracked so LiveFeedHealthIndicator can surface this failure mode too.
+            lastFetchFailureAtMs = System.currentTimeMillis();
             consecutiveFetchFailures.incrementAndGet();
             LOGGER.warn("Error fetching live data for ids {}: {}", ids, e.getMessage(), e);
             return List.of();
@@ -426,7 +493,10 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
      */
     private void runCatchUp(LocalDateTime since) {
         String sql = "SELECT h.id FROM app_historical_data h WHERE h.updated_at > ? "
-                + "ORDER BY h.updated_at ASC LIMIT " + CATCHUP_MAX_ROWS;
+                // DESC: when more than CATCHUP_MAX_ROWS rows changed, keep the MOST RECENT ones (the cap
+                // warning below says "older than the N most recent may not have been recovered"). It used
+                // to be ASC, which kept the oldest rows and permanently lost the newest.
+                + "ORDER BY h.updated_at DESC LIMIT " + CATCHUP_MAX_ROWS;
         List<Long> ids = new ArrayList<>();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -447,6 +517,8 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
             LOGGER.info("Catch-up after reconnect: no rows changed since {}.", since);
             return;
         }
+        // The query returns newest-first; broadcast oldest-first as before.
+        java.util.Collections.reverse(ids);
 
         if (ids.size() >= CATCHUP_MAX_ROWS) {
             LOGGER.warn("Catch-up after reconnect hit the {}-row cap for changes since {} - some missed " +
@@ -462,9 +534,19 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
     private static final int FETCH_FAILURE_HEALTH_THRESHOLD = 3;
     private final java.util.concurrent.atomic.AtomicInteger consecutiveFetchFailures = new java.util.concurrent.atomic.AtomicInteger();
 
-    /** @return true unless the fetch path (separate from the LISTEN connection) has been failing repeatedly. */
+    /**
+     * A failure streak older than this with no newer failure is no longer reported. The counter is
+     * only reset by a later SUCCESSFUL fetch, and in a quiet market (nights, weekends, holidays)
+     * there is no fetch at all - the old logic then kept health DOWN indefinitely after a transient
+     * failure. If the path is still broken, the next fetch fails again and re-reports DOWN.
+     */
+    private static final long FETCH_FAILURE_HEALTH_WINDOW_MS = 120_000;
+    private volatile long lastFetchFailureAtMs;
+
+    /** @return true unless the fetch path (separate from the LISTEN connection) has been failing repeatedly and recently. */
     public boolean isFetchHealthy() {
-        return consecutiveFetchFailures.get() < FETCH_FAILURE_HEALTH_THRESHOLD;
+        return consecutiveFetchFailures.get() < FETCH_FAILURE_HEALTH_THRESHOLD
+                || System.currentTimeMillis() - lastFetchFailureAtMs > FETCH_FAILURE_HEALTH_WINDOW_MS;
     }
 
     /**
@@ -483,19 +565,45 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
     /** @return true if the trigger/function were confirmed present (created now or already existed). */
     private boolean createTriggerIfNeeded(Connection conn) {
         try (Statement stmt = conn.createStatement()) {
-            stmt.executeUpdate("""
-                CREATE OR REPLACE FUNCTION notify_new_historical_data() RETURNS trigger AS $$
-                BEGIN
-                  PERFORM pg_notify('new_historical_data', NEW.id::text);
-                  RETURN NEW;
-                END;
-                $$ LANGUAGE plpgsql;
-                """);
+            // Bounded: CREATE TRIGGER needs a table lock, and while it waits behind a long
+            // transaction it also queues every writer's INSERT/UPDATE behind itself. Now that this
+            // can run mid-session from the poll loop (recheckTrigger), an unbounded wait would also
+            // freeze notification polling. On timeout the exception below makes this return false
+            // and the caller retries later.
+            stmt.setQueryTimeout(Math.max(queryTimeoutSeconds, 30));
+            try {
+                stmt.executeUpdate("""
+                    CREATE OR REPLACE FUNCTION notify_new_historical_data() RETURNS trigger AS $$
+                    BEGIN
+                      PERFORM pg_notify('new_historical_data', NEW.id::text);
+                      RETURN NEW;
+                    END;
+                    $$ LANGUAGE plpgsql;
+                    """);
+            } catch (Exception functionError) {
+                // CREATE OR REPLACE needs ownership (or CREATE on the schema). If the function is
+                // already there - e.g. created by another role - it is usable as-is, so carry on to
+                // the trigger step instead of leaving the listener DOWN forever. Only give up when
+                // the function does not exist at all.
+                LOGGER.warn("Could not create/replace function notify_new_historical_data() ({}); "
+                        + "checking whether it already exists.", functionError.getMessage());
+                boolean functionExists;
+                try (ResultSet rs = stmt.executeQuery(
+                        "SELECT 1 FROM pg_proc WHERE proname = 'notify_new_historical_data'")) {
+                    functionExists = rs.next();
+                }
+                if (!functionExists) {
+                    throw functionError;
+                }
+            }
             stmt.executeUpdate("""
                 DO $$
                 BEGIN
                     IF NOT EXISTS (
-                        SELECT 1 FROM pg_trigger WHERE tgname = 'app_historical_data_notify'
+                        SELECT 1 FROM pg_trigger
+                        WHERE tgname = 'app_historical_data_notify'
+                          AND tgrelid = 'app_historical_data'::regclass
+                          AND NOT tgisinternal
                     ) THEN
                         BEGIN
                             EXECUTE 'CREATE TRIGGER app_historical_data_notify AFTER INSERT OR UPDATE ON app_historical_data FOR EACH ROW EXECUTE FUNCTION notify_new_historical_data();';

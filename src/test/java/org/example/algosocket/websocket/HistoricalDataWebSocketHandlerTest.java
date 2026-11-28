@@ -164,13 +164,12 @@ class HistoricalDataWebSocketHandlerTest {
     }
 
     @Test
-    void liveFeedInitWithLatestOnly_sessionNotBroadcastEligibleUntilAfterSnapshot() throws Exception {
-        // Real ordering test: the snapshot stub fires a live broadcast for a MATCHING candle while
-        // the snapshot query is "running". With the correct snapshot-then-subscribe order, the
-        // session isn't registered yet, so that broadcast reaches nobody - the session receives
-        // ONLY the snapshot (1 message). With the buggy register-then-snapshot order, the broadcast
-        // would also land, delivering a newer candle before the older snapshot (2 messages) - the
-        // exact stale-overwrite race. Asserting exactly 1 send during init distinguishes them.
+    void liveFeedInitWithLatestOnly_tickDuringSnapshotIsDeliveredAfterSnapshotNotBefore() throws Exception {
+        // Ordering test: the snapshot stub fires a live broadcast for a MATCHING candle while the
+        // snapshot query is "running". The session is registered (so the tick is NOT lost - the old
+        // snapshot-then-subscribe gap) but the tick is buffered and must reach the client strictly
+        // AFTER the snapshot, never before it (the stale-overwrite race). So the session receives
+        // exactly: [snapshot, buffered tick], in that order.
         WebSocketSession session = mockSession("s1");
         handler.afterConnectionEstablished(session);
         when(historicalDataService.getLatestPerFilterAsJson(any())).thenAnswer(inv -> {
@@ -181,18 +180,47 @@ class HistoricalDataWebSocketHandlerTest {
         String json = "{\"type\":\"LIVE_FEED_INIT\",\"filters\":[{\"stockname\":\"NIFTY 50\",\"stock_symbol\":\"NIFTY\",\"interval\":\"1m\"}],\"latestOnly\":true}";
         handler.handleTextMessage(session, new TextMessage(json));
 
-        // The whole latestOnly tail (snapshot send + registration) runs as one task on
-        // queryExecutor now (see initLiveFeed) rather than synchronously - timeout() waits for
-        // the snapshot send to happen. The concurrent broadcast fired from inside the mock's
-        // thenAnswer still must not have reached this session: it runs on the SAME queryExecutor
-        // task, strictly before registration (which follows the send() call below it in
-        // initLiveFeedTail), so liveFeedIndex has nothing for it to find regardless of timing.
-        verify(session, timeout(1000).times(1)).sendMessage(any(TextMessage.class));
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(session, timeout(1000).times(2)).sendMessage(captor.capture());
+        assertThat(captor.getAllValues().get(0).getPayload()).contains("BOOT");
+        assertThat(captor.getAllValues().get(1).getPayload()).contains("NIFTY 50");
 
         // And after init completes, the session IS subscribed - a later broadcast reaches it,
         // dispatched async (see submitSend) - timeout() polls for it.
         handler.broadcastRealTimeData(sampleData("NIFTY 50", "NIFTY", "1m"));
-        verify(session, timeout(1000).times(2)).sendMessage(any(TextMessage.class));
+        verify(session, timeout(1000).times(3)).sendMessage(any(TextMessage.class));
+    }
+
+    @Test
+    void reInitWhileFirstSnapshotInFlight_staleSnapshotIsNotSentAfterFresherOne() throws Exception {
+        // A slow first snapshot read must not reach the client after the re-init's own (fresher) snapshot.
+        WebSocketSession session = mockSession("s1");
+        handler.afterConnectionEstablished(session);
+        java.util.concurrent.CountDownLatch firstIn = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch firstRelease = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        when(historicalDataService.getLatestPerFilterAsJson(any())).thenAnswer(inv -> {
+            if (calls.incrementAndGet() == 1) {
+                firstIn.countDown();
+                firstRelease.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return "[{\"stockname\":\"STALE\"}]";
+            }
+            return "[{\"stockname\":\"FRESH\"}]";
+        });
+        String json = "{\"type\":\"LIVE_FEED_INIT\",\"filters\":[{\"stockname\":\"NIFTY 50\",\"stock_symbol\":\"NIFTY\",\"interval\":\"1m\"}],\"latestOnly\":true}";
+        handler.handleTextMessage(session, new TextMessage(json));
+        assertThat(firstIn.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        handler.handleTextMessage(session, new TextMessage(json));
+
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(session, timeout(1000).times(1)).sendMessage(captor.capture());
+        assertThat(captor.getValue().getPayload()).contains("FRESH");
+
+        firstRelease.countDown();
+        // Give the stale task time to finish; it must send nothing.
+        verify(historicalDataService, timeout(1000).times(2)).getLatestPerFilterAsJson(any());
+        Thread.sleep(200);
+        verify(session, times(1)).sendMessage(any(TextMessage.class));
     }
 
     @Test
