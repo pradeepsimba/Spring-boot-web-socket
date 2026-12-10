@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   app:
     build: .
@@ -12,6 +10,12 @@ services:
       - "host.docker.internal:host-gateway"
     mem_limit: 768m
     restart: always
+    # Log rotation (AUDITED 2026-12-10): no limit before, so the json-file log grew without bound.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     # spring.lifecycle.timeout-per-shutdown-phase (application.properties) gives the app a 20s
     # graceful-drain budget on SIGTERM (PostgresNotificationListener.stop(), broadcast-executor
     # awaitTermination). Compose's own default stop_grace_period is 10s, which would SIGKILL the

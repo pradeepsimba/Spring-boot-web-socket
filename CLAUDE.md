@@ -1,5 +1,7 @@
 # Spring-boot-web-socket (`algo_socket`) - CLAUDE.md
 
+> AUDITED 2026-12-10: remove.sh scoped to project `ws` (was host-wide `docker system prune -a`), deploy.sh cd's to its dir, compose gets log rotation. Port 8083 is published on 0.0.0.0.
+
 > RE-REVIEWED 2026-11-28 with compile + new tests: 27 throwaway break-tests (snapshot buffer/dedupe/overflow/close-mid-snapshot, evict-on-send-failure, 300 cap, error frames, listener trigger recheck/catch-up/health) found ONE bug, fixed in `initLiveFeedTail` (a superseded latestOnly snapshot is no longer sent after a re-init's fresher one); regression test `reInitWhileFirstSnapshotInFlight_staleSnapshotIsNotSentAfterFresherOne` added to `HistoricalDataWebSocketHandlerTest` (16 tests now pass); the throwaway tests were not added to the repo.
 
 > **COMPILE-VERIFIED 2026-11-28:** built in a scratch copy with Temurin JDK 21 and Gradle: `compileJava` + `compileTestJava` succeed, the 15 unit tests (HistoricalDataWebSocketHandlerTest 9, HistoricalDataQueryBuilderTest 6) pass, and `bootJar` leaves exactly one jar (`algo_socket-1.0-SNAPSHOT.jar`). The context-load test (AlgosocketApplicationTests) and anything needing a real database/WebSocket client were NOT run. Where the FIXED notes below say 'uncompiled' they predate this check.
