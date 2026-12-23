@@ -188,6 +188,10 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
     // this listener's very first successful connection, when there is nothing yet to catch up from.
     private volatile LocalDateTime lastProcessedMarker;
 
+    /** Start of a reconnect gap whose catch-up query failed; retried every CATCHUP_RETRY_INTERVAL_MS until it succeeds. */
+    private volatile LocalDateTime catchUpPendingSince;
+    private static final long CATCHUP_RETRY_INTERVAL_MS = 30_000;
+
     @Override
     public void run() {
         while (running) {
@@ -237,10 +241,20 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
             // therefore nothing yet to have missed.
             LocalDateTime catchUpSince = lastProcessedMarker;
             LocalDateTime listenEstablishedAt = LocalDateTime.now();
+            boolean catchUpOk = true;
             if (catchUpSince != null) {
-                runCatchUp(catchUpSince);
+                catchUpOk = runCatchUp(catchUpSince);
             }
             lastProcessedMarker = listenEstablishedAt;
+            // A failed catch-up query (e.g. timeout) must not lose the gap: remember where it started
+            // and retry it from the loop below until it succeeds. (Keeping the OLD marker is not
+            // enough - the first live NOTIFY batch moves the marker to the newest updated_at within
+            // milliseconds, so the gap would be skipped anyway.)
+            if (!catchUpOk && catchUpSince != null
+                    && (catchUpPendingSince == null || catchUpSince.isBefore(catchUpPendingSince))) {
+                catchUpPendingSince = catchUpSince;
+            }
+            long nextCatchUpRetryAtMs = System.currentTimeMillis() + CATCHUP_RETRY_INTERVAL_MS;
 
             long lastKeepAliveAtMs = System.currentTimeMillis();
             long nextTriggerCheckAtMs = lastKeepAliveAtMs + TRIGGER_RECHECK_INTERVAL_MS;
@@ -259,6 +273,14 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
                                 "Live-feed LISTEN connection failed keepalive check (isValid returned false)");
                     }
                     lastKeepAliveAtMs = nowMs;
+                }
+
+                LocalDateTime pendingGap = catchUpPendingSince;
+                if (pendingGap != null && nowMs >= nextCatchUpRetryAtMs) {
+                    if (runCatchUp(pendingGap)) {
+                        catchUpPendingSince = null;
+                    }
+                    nextCatchUpRetryAtMs = System.currentTimeMillis() + CATCHUP_RETRY_INTERVAL_MS;
                 }
 
                 if (nowMs >= nextTriggerCheckAtMs) {
@@ -491,7 +513,7 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
      * (mirrors fetchChunk), never the dedicated LISTEN connection, which must stay free to keep
      * polling notifications.
      */
-    private void runCatchUp(LocalDateTime since) {
+    private boolean runCatchUp(LocalDateTime since) {
         String sql = "SELECT h.id FROM app_historical_data h WHERE h.updated_at > ? "
                 // DESC: when more than CATCHUP_MAX_ROWS rows changed, keep the MOST RECENT ones (the cap
                 // warning below says "older than the N most recent may not have been recovered"). It used
@@ -510,12 +532,12 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
         } catch (Exception e) {
             LOGGER.warn("Catch-up query for rows changed since {} failed - any updates missed while " +
                     "disconnected will NOT be recovered for this reconnect: {}", since, e.getMessage(), e);
-            return;
+            return false;
         }
 
         if (ids.isEmpty()) {
             LOGGER.info("Catch-up after reconnect: no rows changed since {}.", since);
-            return;
+            return true;
         }
         // The query returns newest-first; broadcast oldest-first as before.
         java.util.Collections.reverse(ids);
@@ -528,6 +550,7 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
             LOGGER.info("Catch-up after reconnect: recovering {} row(s) changed since {}.", ids.size(), since);
         }
         fetchAndBroadcast(ids);
+        return true;
     }
 
     /** Above this many consecutive fetchChunk failures, the fetch path is reported unhealthy. */

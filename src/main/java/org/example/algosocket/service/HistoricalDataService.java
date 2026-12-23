@@ -73,8 +73,10 @@ public class HistoricalDataService {
 
         if (!misses.isEmpty()) {
             List<HistoricalData> fetched = repository.findLatestPerFilter(misses);
+            // Stamp AFTER the query: a query slower than the TTL must not store an already-expired entry.
+            long storedAt = System.nanoTime();
             for (HistoricalData data : fetched) {
-                latestCache.put(CacheKey.of(data), new CachedLatest(data, now));
+                latestCache.put(CacheKey.of(data), new CachedLatest(data, storedAt));
                 result.add(data);
             }
         }

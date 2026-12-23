@@ -346,7 +346,15 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
 
     private void addToIndex(WebSocketSession session, List<FilterCriteria.FilterObject> filterObjects) {
         for (FilterCriteria.FilterObject fo : filterObjects) {
-            liveFeedIndex.computeIfAbsent(FilterKey.of(fo), k -> new CopyOnWriteArrayList<>()).addIfAbsent(session);
+            // compute() (not computeIfAbsent + addIfAbsent): the add must happen under the map's per-key
+            // lock, otherwise a concurrent removeFromIndex can drop the just-emptied list from the map
+            // between the lookup and the add, leaving this session in an orphaned list that never
+            // receives ticks.
+            liveFeedIndex.compute(FilterKey.of(fo), (k, sessions) -> {
+                CopyOnWriteArrayList<WebSocketSession> list = sessions != null ? sessions : new CopyOnWriteArrayList<>();
+                list.addIfAbsent(session);
+                return list;
+            });
         }
     }
 
