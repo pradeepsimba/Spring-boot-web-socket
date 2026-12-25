@@ -1,3 +1,11 @@
+> **LIVE PAGE DATE 2026-12-25 (edited, NOT rebuilt):** `live_feed.html` now takes "today" in IST, not UTC (before 05:30 IST it loaded the previous day).
+
+> **POOLQ 2026-12-24 (edited, NOT rebuilt):** `liveFeedJdbcTemplate` was wired to the main pool (`@Primary` beat the parameter name); subscribe-time snapshot queries now use the live-feed pool. Keep `LIVEFEED_DB_POOL_SIZE` >= 21 with the default fetch parallelism.
+
+> **SEVENTH PASS 2026-12-24 (edited, NOT rebuilt; full tests pass in a throwaway build, no DB):** a failed catch-up after the trigger re-check recreates the NOTIFY trigger is now remembered in `catchUpPendingSince` and retried, instead of losing those rows.
+
+> **SIXTH PASS 2026-12-24 (edited, NOT rebuilt; node test with a fake DOM, not a real browser):** `live_feed.html`: "Reload" is clickable after a successful load; re-opening the socket no longer starts an endless close/reconnect cycle (latent until the button was enabled); stock names are escaped before `innerHTML`.
+
 > **FIFTH PASS 2026-12-24 (read-only review, nothing changed):** (1) a failing catch-up retry runs inline on the single listener thread (up to ~10 s block every 30 s); (2) `fetchChunk` swallows its exception and returns an empty list, so a failed chunk loses candle updates and the marker still advances past them; (3) live ticks beyond the 2000-entry per-session buffer are dropped while a snapshot is outstanding and never replayed.
 
 > **FIXED 2026-12-23 (second pass; compiles + tests pass in a scratch build, `ws` NOT rebuilt):** a FAILED reconnect catch-up is now remembered in `catchUpPendingSince` and retried every 30 s from the listener loop until it succeeds (the first-pass 'keep the old marker' was not enough: the first live NOTIFY batch moves the marker within milliseconds); the latest-per-filter cache entry is stamped AFTER the query (a query slower than the 300 ms TTL stored an already-expired entry). Reported, not changed: two vacuous handler tests (`never()` right after an async broadcast), `docker build` runs `gradle build` incl. tests, LISTEN connections return to the pool without `UNLISTEN`.

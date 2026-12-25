@@ -1,6 +1,7 @@
 package org.example.algosocket.config;
 
 import com.zaxxer.hikari.HikariDataSource;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -75,7 +76,7 @@ public class LiveFeedDataSourceConfig {
     }
 
     @Bean
-    public JdbcTemplate liveFeedJdbcTemplate(DataSource liveFeedDataSource,
+    public JdbcTemplate liveFeedJdbcTemplate(@Qualifier("liveFeedDataSource") DataSource liveFeedDataSource,
                                              @Value("${spring.jdbc.template.query-timeout:10}") int queryTimeoutSeconds) {
         JdbcTemplate template = new JdbcTemplate(liveFeedDataSource);
         template.setQueryTimeout(queryTimeoutSeconds);

@@ -67,6 +67,10 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
     // Live-feed subscription filters only. Kept separate from one-shot query criteria so a later
     // one-shot query on the same socket can't silently clobber (and thereby kill) the live feed.
     private final Map<String, FilterCriteria> liveFeedFilters = new ConcurrentHashMap<>();
+    // Arrival order of LIVE_FEED_INIT messages, and the one each session is registered under: a
+    // latestOnly init waits in queryExecutor's queue and must not overwrite a newer one.
+    private final AtomicLong initSequence = new AtomicLong();
+    private final Map<String, Long> registeredInit = new ConcurrentHashMap<>();
     // Every send for a given session goes through the SAME decorator instance so concurrent sends
     // from the broadcast thread and the WebSocket container's own dispatch thread are serialized.
     private final Map<String, ConcurrentWebSocketSessionDecorator> sessionSenders = new ConcurrentHashMap<>();
@@ -341,6 +345,7 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             removeFromIndex(session, previous);
             sessionSenders.remove(session.getId());
             pendingSnapshots.remove(session.getId());
+            registeredInit.remove(session.getId());
         }
     }
 
@@ -418,6 +423,7 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
         }
 
         boolean latestOnly = Boolean.TRUE.equals(messageMap.get("latestOnly"));
+        long sequence = initSequence.incrementAndGet();
         if (latestOnly) {
             // Only THIS path touches the DB (the bootstrap-snapshot query) - the same hazard
             // runOneShotQuery was already fixed for: a reconnect storm (up to ~125 concurrent
@@ -437,7 +443,7 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             // perspective, had already finished subscribing. Keeping the no-DB-query path
             // synchronous (below) closes that gap and matches the original guarantee.
             try {
-                queryExecutor.execute(() -> initLiveFeedTail(session, filterObjects, true));
+                queryExecutor.execute(() -> initLiveFeedTail(session, filterObjects, true, sequence));
             } catch (RejectedExecutionException e) {
                 LOGGER.warn("Query executor queue full; rejecting LIVE_FEED_INIT for session {}", session.getId());
                 // Nothing was changed for this session: any PREVIOUS subscription stays active
@@ -446,12 +452,12 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
                 send(session, "{\"error\":\"server_busy\",\"retry_after_ms\":1000}");
             }
         } else {
-            initLiveFeedTail(session, filterObjects, false);
+            initLiveFeedTail(session, filterObjects, false, sequence);
         }
     }
 
     private void initLiveFeedTail(WebSocketSession session, List<FilterCriteria.FilterObject> filterObjects,
-                                   boolean latestOnly) {
+                                   boolean latestOnly, long sequence) {
         // Registration happens FIRST, but a latestOnly session is registered together with a
         // PendingSnapshot buffer: live ticks that arrive between registration and the end of the
         // snapshot send are held back and only released AFTER the snapshot has been sent. That keeps
@@ -473,6 +479,17 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
         synchronized (session) {
             if (!sessionSenders.containsKey(session.getId())) {
                 return;
+            }
+            Long registered = registeredInit.get(session.getId());
+            if (registered != null && registered > sequence) {
+                return; // a newer LIVE_FEED_INIT already replaced this one while it was queued
+            }
+            registeredInit.put(session.getId(), sequence);
+            // An older init's snapshot query may still be running: release what it buffered now, so
+            // those ticks stay ahead of newer ones and this subscription is not held back by it.
+            PendingSnapshot stale = pendingSnapshots.get(session.getId());
+            if (stale != null) {
+                flushPending(session, stale, null);
             }
             // The buffer must be visible BEFORE the session becomes visible in liveFeedIndex.
             if (pending != null) {
@@ -533,6 +550,10 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
             }
             pending.closed = true;
             dropped = pending.dropped;
+            // Emptied so a second flush (a re-init, then the old query finishing) resends nothing.
+            pending.rows.clear();
+            pending.payloads.clear();
+            pending.dropped = 0;
         }
         pendingSnapshots.remove(session.getId(), pending);
         if (dropped > 0) {

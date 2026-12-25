@@ -609,7 +609,7 @@
     =========================================================== */
 
     // Date range for historical data (format: YYYY-MM-DDTHH:MM:SS)
-    const _today = new Date().toISOString().slice(0, 10);
+    const _today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10); // IST date (UTC+5:30)
     const FROM_DATE = `${_today}T09:15:00`;
     const TO_DATE   = `${_today}T15:30:00`;
 
@@ -668,6 +668,7 @@
     =========================================================== */
 
     let socket = null;
+    let reconnectTimer = null;
     let reconnectDelay = 1000; // starts at 1s, doubles on each failed retry (max 30s)
 
 
@@ -743,10 +744,14 @@
        TABLE ROW HELPERS
     =========================================================== */
 
+    // Symbol as used inside element ids. The history rows echo the tracked symbol while live rows
+    // carry the stored one, and the two can differ in letter case ("Nifty 50" / "NIFTY 50").
+    const symbolKey = symbol => String(symbol).toUpperCase();
+
     // Build one <tr> from a candle data object
     function createRow(symbol, interval, item) {
       const tr = document.createElement("tr");
-      tr.id = `row-${symbol}-${interval}-${item.start_time}`;
+      tr.id = `row-${symbolKey(symbol)}-${interval}-${item.start_time}`;
 
       // Green row if price closed higher than it opened, red if lower
       tr.className = parseFloat(item.close) >= parseFloat(item.open) ? "bullish" : "bearish";
@@ -821,22 +826,30 @@
       `).join("");
     }
 
-    // quote/ltp/snap are the SAME current value on every row of a stock (LEFT JOIN app_info, not
-    // per-candle data) - any row that has one is as good as any other, so just take the first hit
-    // across whichever intervals were requested.
+    // In the historical reply each candle's quote/ltp/snap is a list of {recorded_at, value}, the
+    // ticks recorded during that candle (live rows carry plain strings instead). The panel shows
+    // the newest value of each across whichever intervals were requested.
     function findLatestInfo(stock) {
+      const latest = {}, latestAt = {};
       for (const interval of stock.intervals) {
-        const rows = stock[`${interval} data`] || [];
-        const withInfo = rows.find(r => r.quote || r.ltp || r.snap);
-        if (withInfo) return withInfo;
+        for (const row of stock[`${interval} data`] || []) {
+          for (const field of ["quote", "ltp", "snap"]) {
+            const ticks = row[field];
+            const tick = ticks && ticks[ticks.length - 1];
+            if (tick && !(latestAt[field] >= tick.recorded_at)) {
+              latest[field] = tick.value;
+              latestAt[field] = tick.recorded_at;
+            }
+          }
+        }
       }
-      return null;
+      return latest;
     }
 
     function buildInfoPanel(stock) {
       const panel = document.createElement("div");
       panel.className = "stock-info-panel";
-      panel.id = `info-${stock.stock_symbol}`;
+      panel.id = `info-${symbolKey(stock.stock_symbol)}`;
       panel.innerHTML = renderInfoRows(findLatestInfo(stock));
       return panel;
     }
@@ -923,7 +936,7 @@
         const chip = document.createElement("div");
         chip.className = "stock-chip";
         chip.innerHTML = `
-          <span>${stock.stockname} (${stock.stock_symbol}) — ${stock.intervals.join(", ")}</span>
+          <span>${escapeHtml(stock.stockname)} (${escapeHtml(stock.stock_symbol)}) — ${stock.intervals.join(", ")}</span>
           <button type="button" aria-label="Remove">×</button>
         `;
         chip.querySelector("button").addEventListener("click", () => removeStock(index));
@@ -1006,6 +1019,7 @@
         renderData(data);   // draw the tables
         initWebSocket();    // then open the live feed
         setLoadBtnText("reload");
+        btn.disabled = false;
 
       } catch (err) {
         showError(`Failed to load data: ${err.message}`);
@@ -1034,8 +1048,8 @@
         const cardHeader = document.createElement("div");
         cardHeader.className = "stock-card-header";
         cardHeader.innerHTML = `
-          <h2>${stock.stockname}</h2>
-          <span class="stock-badge">${stock.stock_symbol}</span>
+          <h2>${escapeHtml(stock.stockname)}</h2>
+          <span class="stock-badge">${escapeHtml(stock.stock_symbol)}</span>
         `;
         card.appendChild(cardHeader);
         card.appendChild(buildInfoPanel(stock));
@@ -1046,7 +1060,7 @@
 
         for (const interval of stock.intervals) {
           const rows = stock[`${interval} data`] || []; // key format from API: "1m data"
-          const sectionId = `interval-${stock.stock_symbol}-${interval}`;
+          const sectionId = `interval-${symbolKey(stock.stock_symbol)}-${interval}`;
 
           const section = document.createElement("div");
           section.className = "interval-section";
@@ -1076,7 +1090,9 @@
           if (rows.length === 0) {
             // No data for this interval
             const emptyRow = document.createElement("tr");
-            emptyRow.innerHTML = `<td colspan="6" class="empty-state">No data available</td>`;
+            // An interval that failed on the server still arrives as HTTP 200 with no rows.
+            const emptyText = stock[`${interval} error`] ? "Failed to load data" : "No data available";
+            emptyRow.innerHTML = `<td colspan="6" class="empty-state">${emptyText}</td>`;
             tbody.appendChild(emptyRow);
           } else {
             for (const item of rows) {
@@ -1101,8 +1117,14 @@
     =========================================================== */
 
     function initWebSocket() {
-      // Close any existing connection before opening a new one
-      if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+      // Close any existing connection before opening a new one. Its onclose must be detached
+      // first (and any pending retry dropped), or the old socket schedules a reconnect that
+      // closes the new one, which schedules another, forever.
+      clearTimeout(reconnectTimer);
+      if (socket) {
+        socket.onclose = null;
+        if (socket.readyState < WebSocket.CLOSING) socket.close();
+      }
 
       setWsStatus("connecting");
       socket = new WebSocket(WS_URL);
@@ -1138,7 +1160,7 @@
       socket.onclose = () => {
         setWsStatus("disconnected");
         // Auto-reconnect with exponential backoff: 1s → 2s → 4s → … → 30s max
-        setTimeout(initWebSocket, reconnectDelay);
+        reconnectTimer = setTimeout(initWebSocket, reconnectDelay);
         reconnectDelay = Math.min(reconnectDelay * 2, 30000);
       };
 
@@ -1151,11 +1173,11 @@
     =========================================================== */
 
     function applyLiveUpdate(update) {
-      const sectionId = `interval-${update.stock_symbol}-${update.interval}`;
+      const sectionId = `interval-${symbolKey(update.stock_symbol)}-${update.interval}`;
       const section   = document.getElementById(sectionId);
       if (!section) return; // section not rendered yet, ignore
 
-      const rowId       = `row-${update.stock_symbol}-${update.interval}-${update.start_time}`;
+      const rowId       = `row-${symbolKey(update.stock_symbol)}-${update.interval}-${update.start_time}`;
       const existingRow = document.getElementById(rowId);
 
       // Helper: remove the "No data available" placeholder row if present
@@ -1203,7 +1225,7 @@
       // fetch) - refresh the stock's info panel so it doesn't stay frozen at whatever the
       // historical bootstrap fetch happened to return.
       if (update.quote || update.ltp || update.snap) {
-        const panel = document.getElementById(`info-${update.stock_symbol}`);
+        const panel = document.getElementById(`info-${symbolKey(update.stock_symbol)}`);
         if (panel) panel.innerHTML = renderInfoRows(update);
       }
     }

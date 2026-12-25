@@ -197,7 +197,7 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
         while (running) {
             try {
                 listenOnce();
-            } catch (Exception e) {
+            } catch (Throwable e) { // an Error (e.g. OOM) must not end this thread and leave the feed dead
                 LOGGER.warn("PostgresNotificationListener connection lost: {}", e.getMessage(), e);
             } finally {
                 connected = false;
@@ -348,8 +348,11 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
                 triggerConfirmed = true;
                 triggerEverConfirmed = true;
                 LocalDateTime since = lastProcessedMarker;
-                if (since != null) {
-                    runCatchUp(since); // recover rows written while NOTIFY was not firing
+                // Recover rows written while NOTIFY was not firing. A failed query is remembered
+                // and retried by the listen loop, like a failed reconnect catch-up.
+                if (since != null && !runCatchUp(since)
+                        && (catchUpPendingSince == null || since.isBefore(catchUpPendingSince))) {
+                    catchUpPendingSince = since;
                 }
                 return true;
             }
@@ -515,6 +518,9 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
      */
     private boolean runCatchUp(LocalDateTime since) {
         String sql = "SELECT h.id FROM app_historical_data h WHERE h.updated_at > ? "
+                // Same start_time window as fetchChunk: rows outside it are never broadcast, so they must not
+                // use up the row cap (a backfill during the gap pushed out the live candles).
+                + "AND h.start_time >= ? AND h.start_time < ? "
                 // DESC: when more than CATCHUP_MAX_ROWS rows changed, keep the MOST RECENT ones (the cap
                 // warning below says "older than the N most recent may not have been recovered"). It used
                 // to be ASC, which kept the oldest rows and permanently lost the newest.
@@ -524,6 +530,9 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setQueryTimeout(queryTimeoutSeconds);
             ps.setObject(1, since);
+            java.time.LocalDate todayIst = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
+            ps.setObject(2, todayIst.minusDays(1).atStartOfDay());
+            ps.setObject(3, todayIst.plusDays(2).atStartOfDay());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     ids.add(rs.getLong("id"));
