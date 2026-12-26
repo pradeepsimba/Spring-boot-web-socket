@@ -21,6 +21,8 @@
 - 2026-12-24 `live_feed.html`: live rows ignored when the symbol's letter case differed (PROGRESS.md, batch b67).
 
 ## Report only
+- Real jar, DB refusing connections mid-run: `/actuator/health` gave no answer within 60 s (two pools x 30 s connection
+  timeout). Check whether any healthcheck or monitor has a shorter limit before changing anything.
 - By reading only (batch listen1): no catch-up after the FIRST successful LISTEN, so a client that subscribed just before
   it (or while the first LISTEN was being retried) misses the last update of a candle that closed in between. A forming
   candle is repaired by its next update. Not changed: narrow, and a startup catch-up would add broadcasts.
@@ -30,6 +32,9 @@
 - FIXED 2026-12-25 (batch livedate2, needs a `ws` rebuild): `live_feed.html` took "today" from the UTC date.
 
 ## NEEDS HUMAN DECISION
+- (2026-12-26, by reading only, not tested) A `LIVE_FEED_INIT{latestOnly:true}` whose snapshot query fails gets no
+  reply (only a server log); one-shot queries answer `query_failed`. Live ticks still follow once the DB is back.
+  Sending `{"error":"query_failed"}` here too would change what clients receive: your choice.
 - A one-shot reply or `query_timeout` notice is silently lost if `queryExecutor`'s queue is full
   (`whenCompleteAsync(..., queryExecutor)`; by reading, not tested). Listed as "still open" in `CLAUDE.md`, so batches
   skip it: say if you want it fixed.

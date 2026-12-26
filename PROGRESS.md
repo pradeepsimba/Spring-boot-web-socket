@@ -210,3 +210,32 @@ sends no snapshot. 16 existing tests pass.
 ## 2026-12-26 04:32 UTC, batch uiqa: read only, nothing proven, no edit
 - Read `HistoricalDataService`, `HistoricalDataRepository`, `HistoricalDataQueryBuilder`, the `model/` classes,
   `LiveFeedDataSourceConfig`, `LiveFeedHealthIndicator`. Nothing built or run.
+
+## 2026-12-26 11:30 UTC, batch nonerow: runtime startup / DB-outage / SIGTERM test (no edit)
+Real jar built from a scratch copy (dummy DB password) + throwaway postgres:18, no network: `AUTOPILOT/scratch/sprrun/run.sh`
+(T.java; delete nothing, rebuild app.jar with `scratch/spragap/build.sh`). Passed: app starts with the DB refusing
+connections (health 503), turns UP ~20 s after it returns; live push works; after a mid-run outage health UP again ~10 s
+and live push resumes; SIGTERM with a normal client and a second client that did not read (a blocked send was NOT
+confirmed) exits in 0.3 s. The test's subscribes did not set `latestOnly`, so no snapshot query ran and no reply was expected.
+Noted: (1) by reading only, a `latestOnly` subscribe whose snapshot query fails gets no reply (BACKLOG); (2) during the outage
+`/actuator/health` did not answer within 60 s (two pools x 30 s connection timeout); (3) clients see close 1006 on stop.
+
+## 2026-12-26 12:41 UTC, batch rescan: read only, nothing proven, no source edit, nothing run
+`PostgresNotificationListener.java` 150-520 (stop, listen loop, NOTIFY payloads, fetch, time zone: JVM set to IST).
+
+NOT read in batch rescan: `HistoricalDataWebSocketHandler.java` (so this was not a full re-scan).
+
+## 2026-12-26 13:34 UTC, batch oneshot - test only, no source edit
+- `AUTOPILOT/scratch/oneshot/run.sh`: jar built from the current sources (dummy password) + throwaway postgres:18, no
+  network. 17 awkward one-shot queries (mixed case, null list entries, empty filter object, time range with
+  filter_objects, offsets, wrong types) and one mixed-case `latestOnly` subscribe: results as expected.
+- Only oddity: `from_time` "+999999999-01-01T00:00:00" answers `query_failed` rather than `invalid_request` (no real
+  client sends it; not changed). A `from_time` ending in "Z" is read as IST wall-clock (Jackson default; the contract is
+  naive IST).
+- Closed: hung one-shot queries are bounded (10 s query timeout on both pools). By reading only: no shipped client
+  re-subscribes on an open socket except after `server_busy`, so a newer snapshot overtaking older queued ticks was not
+  pursued (not tested).
+
+## 2026-12-26 15:46 UTC, batch tokcollide: read only, nothing proven, no source edit
+Reconnect and catch-up error paths of `PostgresNotificationListener` (whole file). Only the already-logged `fetchChunk`
+swallow case. Angle closed.
