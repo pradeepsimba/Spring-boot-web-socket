@@ -609,14 +609,13 @@
     =========================================================== */
 
     // Date range for historical data (format: YYYY-MM-DDTHH:MM:SS)
-    const _today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10); // IST date (UTC+5:30)
-    const FROM_DATE = `${_today}T09:15:00`;
-    const TO_DATE   = `${_today}T15:30:00`;
+    const istDate = () => new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10); // IST (UTC+5:30)
+    let _today = istDate(); // refreshed on every Load, so a page left open overnight moves on
 
     // API uses same IP as the page but on port 8000 (https); WS on same host/port as the page.
     // include_info=true attaches each candle's current quote/ltp/snap (from app_info) - opt-in
     // server-side since it costs an extra query per stock/interval otherwise skipped by default.
-    const API_URL = `https://${location.hostname}:8000/api/historical-data/?from_date=${FROM_DATE}&to_date=${TO_DATE}&include_info=true`;
+    const apiUrl = () => `https://${location.hostname}:8000/api/historical-data/?from_date=${_today}T09:15:00&to_date=${_today}T15:30:00&include_info=true`;
     const STOCK_PICKER_URL = `https://${location.hostname}:8000/api/stock-picker/`;
     const WS_URL  = `ws://${location.host}/historical-data`;
 
@@ -736,7 +735,11 @@
       // Accepts "2026-05-13T14:30:00" or any ISO string
       const d = new Date(val);
       if (isNaN(d.getTime())) return val;
-      return d.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
+      const time = d.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
+      // The live snapshot sends the newest stored candle, which before the market opens is an
+      // earlier day's: label it, or it reads as one of today's.
+      const day = String(val).slice(0, 10);
+      return day === _today ? time : `${day.slice(8, 10)}/${day.slice(5, 7)} ${time}`;
     }
 
 
@@ -1006,7 +1009,8 @@
       showError("");
 
       try {
-        const res = await fetch(API_URL, {
+        _today = istDate();
+        const res = await fetch(apiUrl(), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(STOCKS),
@@ -1129,6 +1133,9 @@
       setWsStatus("connecting");
       socket = new WebSocket(WS_URL);
 
+      const ws = socket;
+      let subscribe = () => {};
+
       socket.onopen = () => {
         setWsStatus("connected");
         reconnectDelay = 1000; // reset backoff on successful connection
@@ -1142,16 +1149,23 @@
         );
 
         // Tell the server which stocks + intervals we want
-        socket.send(JSON.stringify({
+        subscribe = () => ws.send(JSON.stringify({
           type: "LIVE_FEED_INIT",
           filters: wsFilters,
           latestOnly: true, // server sends only the current (latest) candle
         }));
+        subscribe();
       };
 
       socket.onmessage = ({ data }) => {
         try {
-          JSON.parse(data).forEach(applyLiveUpdate);
+          const msg = JSON.parse(data);
+          // A busy server rejects the subscription and leaves the socket open, so ask again.
+          if (msg.error === "server_busy") {
+            setTimeout(() => { if (socket === ws && ws.readyState === 1) subscribe(); }, msg.retry_after_ms || 1000);
+            return;
+          }
+          msg.forEach(applyLiveUpdate);
         } catch (e) {
           console.error("Could not parse WebSocket message:", e);
         }

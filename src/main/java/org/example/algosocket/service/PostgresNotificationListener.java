@@ -65,6 +65,12 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
     // bounds a normal notification batch, so an unusually long outage can't build one huge query.
     private static final int CATCHUP_MAX_ROWS = 5_000;
 
+    // The writer stamps updated_at = NOW(), which is its transaction START time, not the commit time. A
+    // transaction that started before the last row seen here but committed while disconnected has an
+    // updated_at below the marker, so catch-up looks this much further back. Re-sent rows are read
+    // fresh from the table (current state), so sending one twice is harmless.
+    private static final Duration CATCHUP_OVERLAP = Duration.ofSeconds(60);
+
     private final HistoricalDataWebSocketHandler webSocketHandler;
     // The live-feed-dedicated pool (see LiveFeedDataSourceConfig) - NOT the main spring.datasource
     // pool JdbcTemplate uses. Supplies both this listener's one permanent LISTEN connection and
@@ -529,7 +535,7 @@ public class PostgresNotificationListener implements Runnable, ApplicationListen
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setQueryTimeout(queryTimeoutSeconds);
-            ps.setObject(1, since);
+            ps.setObject(1, since.minus(CATCHUP_OVERLAP));
             java.time.LocalDate todayIst = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
             ps.setObject(2, todayIst.minusDays(1).atStartOfDay());
             ps.setObject(3, todayIst.plusDays(2).atStartOfDay());

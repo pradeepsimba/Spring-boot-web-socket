@@ -1,3 +1,11 @@
+> **LIVE PAGE RELOAD 2026-12-25 (edited, NOT rebuilt; needs `ws`):** `live_feed.html` takes the IST date on each Load, not once at page load.
+
+> **SNAPSHOT CACHE 2026-12-25 (edited, NOT rebuilt; needs `ws`):** the 300 ms latest-candle cache skips a row whose key was broadcast after its query started (`markChanged`, called first in `broadcastRealTimeData`); any new broadcast path must call it.
+
+> **LIVE PAGE ROWS 2026-12-25 (edited, NOT rebuilt; needs `ws`):** `live_feed.html` labels a candle from another day with `DD/MM` (the pre-open snapshot looked like today's) and re-sends its subscription after `server_busy`.
+
+> **2026-12-25 (edited, NOT rebuilt; needs `ws`):** reconnect catch-up now looks 60 s before the marker (`updated_at` is the writer's transaction start, so a commit during the gap could be skipped). Tested with a real jar and throwaway Postgres.
+
 > **LIVE PAGE DATE 2026-12-25 (edited, NOT rebuilt):** `live_feed.html` now takes "today" in IST, not UTC (before 05:30 IST it loaded the previous day).
 
 > **POOLQ 2026-12-24 (edited, NOT rebuilt):** `liveFeedJdbcTemplate` was wired to the main pool (`@Primary` beat the parameter name); subscribe-time snapshot queries now use the live-feed pool. Keep `LIVEFEED_DB_POOL_SIZE` >= 21 with the default fetch parallelism.
@@ -98,6 +106,7 @@ Covered: query-builder SQL strings/param order, handler subscription/broadcast r
 ## Conventions / invariants
 - Keep `HistoricalDataQueryBuilder` JDBC-free; disjunction wrapped in its own parens so time bounds apply to every branch (Q:145-168). Case-insensitivity must stay consistent across SQL `UPPER()`, handler `FilterKey`, service `CacheKey` (S:97-107). `MAX_FILTER_OBJECTS` (H:54) and `MAX_FILTER_LIST_SIZE` (Q:56) both 300 and must stay equal.
 - Preserve: snapshot before registration, sort-by-id before broadcast, per-session lane affinity, `synchronized(session)` in `evict`/`initLiveFeedTail` (H:297,424), `computeIfPresent` cleanup of empty index entries (H:320).
+- `changedAtNanos` (2026-12-25) is likewise never evicted: one entry per key ever broadcast.
 - `latestCache` (S:37) is never evicted (bounded by distinct keys; 300 ms TTL); cache key is UPPER-normalised but `DISTINCT ON` is exact-case, so case-variant duplicates in the DB would yield two snapshot rows for one filter. Negative results (no row) are not cached.
 - Stale comments: H:46-49 cites the client's `_MAX_SYMBOLS_PER_WS` (client now `cfg.WS_MAX_FILTERS_PER_CONN = 35`, `app/config.py:643`, vendor ~40/conn); `LiveFeedDataSourceConfig` javadoc calls the main pool "REST" (no REST endpoint exists); P:20-23 comments.
 

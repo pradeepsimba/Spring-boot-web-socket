@@ -91,6 +91,10 @@ public final class HistoricalDataQueryBuilder {
         validateSize(criteria.getStockSymbols());
         validateSize(criteria.getIntervals());
 
+        if (criteria.getFilterObjects() != null && criteria.getFilterObjects().stream().anyMatch(fo -> fo == null)) {
+            throw new NoFilterCriteriaException("filterObjects must not contain null");
+        }
+
         if (hasFilterObjects(criteria)) {
             return buildFindByFilterObjects(criteria);
         }

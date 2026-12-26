@@ -283,6 +283,7 @@ public class HistoricalDataWebSocketHandler extends TextWebSocketHandler {
     }
 
     public void broadcastRealTimeData(HistoricalData data) {
+        historicalDataService.markChanged(data);
         List<WebSocketSession> sessions = liveFeedIndex.get(FilterKey.of(data));
         if (sessions == null || sessions.isEmpty()) return;
 

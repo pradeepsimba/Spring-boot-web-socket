@@ -1,6 +1,34 @@
 # Spring-boot-web-socket progress (autopilot)
 
+## 2026-12-25 20:26 UTC, batch lfrows: live page (edited, NOT rebuilt - needs a `ws` rebuild)
+File: `src/main/resources/static/live_feed.html`. Backup: `backend_server_algo/AUTOPILOT/scratch/backups/20261225-2030-lfrows/Spring-boot-web-socket/live_feed.html`.
+1. `formatTime`: the `latestOnly` snapshot has no date bound, so before the open the previous day's last candle joined
+   today's table showing only `HH:MM`. A row from another day now reads `DD/MM HH:MM`; today's rows are unchanged.
+2. `socket.onmessage`: after `server_busy` the page stayed "Live" with no subscription. It now sends `LIVE_FEED_INIT`
+   again after `retry_after_ms` (default 1000), only on the same open socket. Other error frames as before.
+Verified (node:22, no network, fake DOM/WebSocket/clock, not a browser): `scratch/lfrows/t.js` 4 FAIL before, all pass
+after; `spring/live_feed_test.js`, `lferr/info_test.js`, `verify-1739/case_test2.js`, `livedate/t.js` pass; syntax ok.
+3. (same batch) `_today` and the request URL were fixed at page load, so Reload the next day asked for the old date.
+   The date is now taken on each Load. `scratch/lfrows/day.js` 2 FAIL before, 4/4 after. Backup:
+   `backend_server_algo/AUTOPILOT/scratch/backups/20261225-2035-lfday/`. `livedate/t.js` reads the removed line;
+   its adapted copy `lfrows/livedate2.js` passes (UTC).
+
 ## Done
+
+### Batch catchoverlap, 2026-12-25 20:06 UTC (edited, NOT rebuilt; needs a `ws` rebuild)
+File: `src/main/java/org/example/algosocket/service/PostgresNotificationListener.java` (`runCatchUp`). The writer stamps
+`updated_at = NOW()` = transaction START. A transaction that began before the last delivered row but committed while the
+LISTEN connection was down fell below the marker and was never re-sent. Catch-up now looks 60 s further back
+(`CATCHUP_OVERLAP`); rows are read fresh, so a repeat carries current data. The window is narrow (a disconnect during a
+writer's commit); a transaction open for more than 60 s can still be missed.
+Verified (`backend_server_algo/AUTOPILOT/scratch/spragap/`, real jar + throwaway postgres:18, no network): new scenario
+FAIL before, PASS after; the sprpg gap scenario 3/3 PASS; builder, handler, ListenerError and RecheckCatchUp tests
+20/20 (context test left out).
+Repeats on the consumer side, by reading: the live query joins `app_info`, so a re-sent row carries the stock's CURRENT
+ltp/quote; the strategy fallback (`market_data._upsert`) drops an older bar and replaces the same bar; `live_feed.html`
+updates the row with the same `start_time`. One edge: in fallback mode a re-sent index row counts as a new index tick
+(`*_index_tick_seq`) even if the feeder is dead. The feeder runs at least 2 writers (`DB_PARALLELISM`, `Launcher.java:66`).
+Overlap rows count against the 5000-row cap; the query is newest-first, so they are the first dropped. Backup: `backend_server_algo/AUTOPILOT/scratch/backups/20261225-2004-catchoverlap/Spring-boot-web-socket/`.
 
 ### Batch livedate2, 2026-12-25 01:11 UTC (edited, NOT rebuilt - needs a `ws` rebuild; finishes the abandoned `livedate` claim)
 File: `src/main/resources/static/live_feed.html` (one line, `_today`). The page took "today" from the UTC date, so
@@ -136,3 +164,49 @@ listener for slow clients, cleanup and disconnect races; no new proven bug. Back
 - Backup (`cmp` identical to the file before this edit):
   `backend_server_algo/AUTOPILOT/scratch/backups/20261224-1853-subord2/websocket/`. It was rebuilt from the 1845 backup
   plus the first fix (`scratch/subord/replay_edits.py`).
+
+## 2026-12-25 ~18:00 UTC, batch ui3: re-scan by reading only, NO source edits, nothing built or run
+Read `PostgresNotificationListener.java` from line 100 to the end. Nothing new and provable. BACKLOG.md edit: closed the
+"immediate first catch-up retry" lead (one extra query, then 30 s spacing). No backup of that one-line note edit.
+
+## 2026-12-25 19:33 UTC, batch ui5 - read only, NO source edits (by reading, nothing run)
+`PostgresNotificationListener.java` and `HistoricalDataWebSocketHandler.java` (all, comments stripped). Nothing new
+provable beyond the items already in BACKLOG.md / CLAUDE.md.
+
+## 2026-12-25 20:35 UTC, batch listen1: read only, NO source edits
+First-LISTEN path of `PostgresNotificationListener` read (see BACKLOG.md "Report only"). Nothing built or run.
+
+## 2026-12-25 20:47 UTC, batch cachestale (edited, NOT rebuilt)
+Backups: `backend_server_algo/AUTOPILOT/scratch/backups/20261225-2045-cachestale/websocket/`. Tests:
+`AUTOPILOT/scratch/cachestale/` (throwaway `gradle:8.7-jdk21`, fake repository; context test left out; no database, no
+real client).
+1. `service/HistoricalDataService.java`, `websocket/HistoricalDataWebSocketHandler.java`: the 300 ms latest-candle
+   cache could give a new `latestOnly` subscriber a row older than an update already broadcast (which it therefore never
+   got; a final candle update stayed wrong until Reload). `broadcastRealTimeData` now marks the key changed before
+   looking up subscribers; a cached row whose query started before that is not used. Before: 25 run, 3 FAIL; after: 25
+   run, 0 FAIL (the fourth new case, unchanged keys still make one query, passed both times). Cost: a key that changed
+   within the last 300 ms is queried again on subscribe (not measured).
+2. `repository/HistoricalDataQueryBuilder.java`: a one-shot `filterObjects:[null]` answered `query_failed` (NPE); now
+   `invalid_request`. Before: 26 run, 1 FAIL; after: 26 run, 0 FAIL.
+
+## 2026-12-25 22:20 UTC, batch ui8: no source edits
+- Stress test (mock sessions and service, throwaway `gradle:8.7-jdk21`, no resources copied, context test left out):
+  3000 sessions re-subscribing, closing, some failing to send, under broadcasts: all five subscription maps end empty.
+  Existing 16 tests pass. Scripts: `../../backend_server_algo/AUTOPILOT/scratch/wsrace/`.
+
+## 2026-12-26 00:08 UTC, batch b1226: read only, NO source edits, nothing built or run
+Slow or failing database angle: notification listener, data source config, repository, service. Nothing proven. The
+WebSocket handler was not re-read this batch.
+
+## 2026-12-26, batch b12260158, by reading only: nothing proven, no edit, nothing run
+Read the WebSocket handler's message/subscribe path, `HistoricalDataQueryBuilder`, `FilterCriteria`, `WebSocketConfig`.
+
+## 2026-12-26 ~02:52 UTC, batch frames: test only, no source edit
+`AUTOPILOT/scratch/frames/` (throwaway `gradle:8.7-jdk21`, no resources, mock service, real handler and query builder):
+odd and oversized frames (bad JSON, 5000-deep nesting, wrong-typed filters and times, over 300 filters). Nothing escaped
+`handleTextMessage`, no `query_failed`; the only silent frames were `LIVE_FEED_INIT` without `latestOnly`, which by design
+sends no snapshot. 16 existing tests pass.
+
+## 2026-12-26 04:32 UTC, batch uiqa: read only, nothing proven, no edit
+- Read `HistoricalDataService`, `HistoricalDataRepository`, `HistoricalDataQueryBuilder`, the `model/` classes,
+  `LiveFeedDataSourceConfig`, `LiveFeedHealthIndicator`. Nothing built or run.

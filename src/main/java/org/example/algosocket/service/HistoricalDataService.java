@@ -35,6 +35,9 @@ public class HistoricalDataService {
     private final HistoricalDataRepository repository;
     private final ObjectMapper objectMapper;
     private final Map<CacheKey, CachedLatest> latestCache = new ConcurrentHashMap<>();
+    // When a row of each key was last broadcast: a cached result whose query started before that
+    // may predate the change, and a subscriber registered after the broadcast would never see it.
+    private final Map<CacheKey, Long> changedAtNanos = new ConcurrentHashMap<>();
 
     public HistoricalDataService(HistoricalDataRepository repository, ObjectMapper objectMapper) {
         this.repository = repository;
@@ -45,6 +48,11 @@ public class HistoricalDataService {
         List<HistoricalData> data = repository.find(filterCriteria);
         LOGGER.debug("Fetched {} records from the database.", data.size());
         return toJson(data);
+    }
+
+    /** Must be called for every changed row, before its subscribers are looked up. */
+    public void markChanged(HistoricalData data) {
+        changedAtNanos.put(CacheKey.of(data), System.nanoTime());
     }
 
     /** Bootstraps a live-feed session with the current candle for each subscribed filter. */
@@ -64,7 +72,9 @@ public class HistoricalDataService {
 
         for (Map.Entry<CacheKey, FilterCriteria.FilterObject> entry : distinct.entrySet()) {
             CachedLatest cached = latestCache.get(entry.getKey());
-            if (cached != null && (now - cached.fetchedAtNanos()) < LATEST_CACHE_TTL_NANOS) {
+            Long changedAt = cached == null ? null : changedAtNanos.get(entry.getKey());
+            if (cached != null && (now - cached.fetchedAtNanos()) < LATEST_CACHE_TTL_NANOS
+                    && (changedAt == null || cached.queryStartedNanos() - changedAt > 0)) {
                 result.add(cached.data());
             } else {
                 misses.add(entry.getValue());
@@ -72,11 +82,12 @@ public class HistoricalDataService {
         }
 
         if (!misses.isEmpty()) {
+            long queryStartedAt = System.nanoTime();
             List<HistoricalData> fetched = repository.findLatestPerFilter(misses);
             // Stamp AFTER the query: a query slower than the TTL must not store an already-expired entry.
             long storedAt = System.nanoTime();
             for (HistoricalData data : fetched) {
-                latestCache.put(CacheKey.of(data), new CachedLatest(data, storedAt));
+                latestCache.put(CacheKey.of(data), new CachedLatest(data, queryStartedAt, storedAt));
                 result.add(data);
             }
         }
@@ -108,6 +119,6 @@ public class HistoricalDataService {
         }
     }
 
-    private record CachedLatest(HistoricalData data, long fetchedAtNanos) {
+    private record CachedLatest(HistoricalData data, long queryStartedNanos, long fetchedAtNanos) {
     }
 }
